@@ -114,13 +114,14 @@ const HEIZUNGEN = {
 };
 
 // KfW 458 – Förderbasis-Staffelung (Stand 21.07.2026, BEG-Reform):
-// WE 1: 28.000 € · WE 2–6: je 15.000 € · WE 7+: je 8.000 € · Deckel je WE: 80 %
+// WE 1: 28.000 € (sinkt ab 01.02.2027 halbjährlich um 750 €) · WE 2–6: je 15.000 € · WE 7+: je 8.000 € · Deckel je WE: 70 % (80 % nur bei Einkommen ≤ 30.000 €, mit Kind ≤ 40.000 €)
 // Effizienzbonus (5 %) und Emissionsminderungszuschlag (2.500 €) sind ersatzlos entfallen.
 const WP_CO2_KWH   = 0.380;
 const KFW_WE1      = 28000;
 const KFW_WE2_6    = 15000;
 const KFW_WE7PLUS  = 8000;
-const KFW_CAP      = 80;
+const KFW_CAP      = 80;   // höchster möglicher Satz (nur niedrige Einkommen)
+const KFW_CAP_STD  = 70;   // Regel-Obergrenze laut KfW-Merkblatt 458
 
 // Klimageschwindigkeitsbonus – gesetzlich festgelegter Abschmelzpfad ab 21.07.2026
 const KLIMA_ZEITRAEUME = [
@@ -130,6 +131,24 @@ const KLIMA_ZEITRAEUME = [
   { id:"p4", von:"2028-02-01", bis:"2028-07-31", satz:4,  label:"01.02.2028 – 31.07.2028" },
   { id:"p5", von:"2028-08-01", bis:null,          satz:0,  label:"ab 01.08.2028 (ausgelaufen)" },
 ];
+// Förderhöchstbetrag WE 1: 28.000 €, sinkt ab 01.02.2027 halbjährlich (01.02. / 01.08.)
+// um je 750 € — maßgeblich ist der Tag der Antragstellung (KfW-Merkblatt 458).
+const KFW_WE1_ABSENKUNG = 750;
+function kfwWE1Hoechstbetrag(datumISO) {
+  const jahr = parseInt(datumISO.slice(0,4), 10);
+  let stufen = 0;
+  for (let j = 2027; j <= jahr; j++) {
+    if (datumISO >= `${j}-02-01`) stufen++;
+    if (datumISO >= `${j}-08-01`) stufen++;
+  }
+  return KFW_WE1 - stufen * KFW_WE1_ABSENKUNG;
+}
+// Stichtag für einen gewählten Antragszeitraum: dessen Beginn, im letzten (offenen)
+// Zeitraum aber das heutige Datum, weil der Betrag dort weiter halbjährlich sinkt.
+function stichtagFuerZeitraum(z) {
+  const heute = new Date().toISOString().slice(0,10);
+  return (z.bis === null && heute > z.von) ? heute : z.von;
+}
 function aktuellerKlimaZeitraum() {
   const heute = new Date().toISOString().slice(0,10);
   return KLIMA_ZEITRAEUME.find(z => heute >= z.von && (z.bis===null || heute <= z.bis)) || KLIMA_ZEITRAEUME[0];
@@ -198,7 +217,8 @@ function berechneJahr(year, heiztyp, verbrauchKwh, preise, steigerung, cop, co2S
 //  • Grundförderung 30 %       → ALLE Wohneinheiten (auch vermietete)
 //  • Klimabonus (gestaffelt)   → NUR selbstgenutzte WE (pro WE max. einmal)
 //  • Einkommensbonus 10–40 %   → NUR selbstgenutzte HAUPTwohneinheit, gestaffelt nach Haushaltseinkommen
-//  • Deckel: max. 80 % je Wohneinheit
+//  • Deckel: max. 70 % je Wohneinheit; 80 % nur, wenn der 40-%-Einkommensbonus greift
+//    (zu versteuerndes Einkommen ≤ 30.000 €, mit Kind ≤ 40.000 €) — laut KfW-Merkblatt 458
 //  • Effizienzbonus und Emissionsminderungszuschlag sind ersatzlos entfallen
 function calcWE({ basis, gasAlt, selbstgenutzt, istHauptwohnung, mitKlima, klimaSatz, einkommenSatz, heiztyp }) {
   const klimaBerechtigt = selbstgenutzt && HEIZUNGEN[heiztyp]?.klimaFaehig && mitKlima && (heiztyp !== "gas" || gasAlt);
@@ -206,22 +226,23 @@ function calcWE({ basis, gasAlt, selbstgenutzt, istHauptwohnung, mitKlima, klima
   const klima = klimaBerechtigt ? klimaSatz : 0;
   // Einkommensbonus ausschließlich für die selbstgenutzte Hauptwohneinheit
   const eink  = istHauptwohnung ? einkommenSatz : 0;
-  const satz  = Math.min(grund + klima + eink, KFW_CAP);
-  return { basis, grund, klima, eink, satz, zuschuss: basis * satz / 100, klimaBerechtigt, istHauptwohnung };
+  const cap   = (istHauptwohnung && einkommenSatz === 40) ? KFW_CAP : KFW_CAP_STD;
+  const satz  = Math.min(grund + klima + eink, cap);
+  return { basis, grund, klima, eink, satz, cap, zuschuss: basis * satz / 100, klimaBerechtigt, istHauptwohnung };
 }
 
 // KfW 458 Förderbasis je Wohneinheit (offiziell, Stand 2025):
 // WE 1: 30.000 € | WE 2–6: je 15.000 € | ab WE 7: je 8.000 €
-function kfwBasisFuerWE(weNummer) {
-  if (weNummer === 1)       return KFW_WE1;
+function kfwBasisFuerWE(weNummer, we1Max = KFW_WE1) {
+  if (weNummer === 1)       return we1Max;
   if (weNummer <= 6)        return KFW_WE2_6;
   return KFW_WE7PLUS;
 }
 
 // Summierte förderfähige Kostenbasis für n Wohneinheiten
-function kfwGesamtbasis(anzahlWE) {
+function kfwGesamtbasis(anzahlWE, we1Max = KFW_WE1) {
   let summe = 0;
-  for (let i = 1; i <= anzahlWE; i++) summe += kfwBasisFuerWE(i);
+  for (let i = 1; i <= anzahlWE; i++) summe += kfwBasisFuerWE(i, we1Max);
   return summe;
 }
 
@@ -235,11 +256,12 @@ function kfwGesamtbasis(anzahlWE) {
 //     (WE1: 28.000 €, WE2–6: 15.000 €, WE7+: 8.000 €).
 //  3. Auf jeden gedeckelten Anteil wird der für DIESE WE gültige Satz gerechnet:
 //       • vermietet:      30 % Grund (keine weiteren Boni)
-//       • selbstgenutzt:  30 % + Klimabonus (gestaffelt) + Einkommensbonus (10–40 %) → max. 80 %
+//       • selbstgenutzt:  30 % + Klimabonus (gestaffelt) + Einkommensbonus (10–40 %) → max. 70 % (80 % nur bei 40-%-Einkommensbonus)
 //       • Einkommensbonus nur für die EINE selbstgenutzte Hauptwohneinheit
 // ─────────────────────────────────────────────────────────────────────────────
 function berechneKfW({ gebaeude, selbstgenutztWE, investition, anzahlWE,
-                       gasAlt, mitKlima, klimaSatz, haushaltseinkommen, kindImHaushalt, heiztyp }) {
+                       gasAlt, mitKlima, klimaSatz, haushaltseinkommen, kindImHaushalt, heiztyp,
+                       we1Max = KFW_WE1 }) {
   const weAnzahl = gebaeude === "efh" ? 1 : (anzahlWE || 2);
   const einkommenSatz = einkommensbonusSatz(haushaltseinkommen, kindImHaushalt);
 
@@ -253,7 +275,7 @@ function berechneKfW({ gebaeude, selbstgenutztWE, investition, anzahlWE,
   let rest = 0;
 
   for (let i = 1; i <= weAnzahl; i++) {
-    const deckel = kfwBasisFuerWE(i);
+    const deckel = kfwBasisFuerWE(i, we1Max);
     const basis  = Math.min(anteilProWE, deckel);     // Anteil, gedeckelt
     rest += Math.max(0, anteilProWE - deckel);         // nicht förderfähiger Überhang
     gesamtBasis += basis;
@@ -287,7 +309,7 @@ function berechneKfW({ gebaeude, selbstgenutztWE, investition, anzahlWE,
   return { we1, we2, weListe, anteilProWE, zuschussGes, effSatz,
            investNetto: investition - zuschussGes,
            basisWE1, basisWE2, basisWeitereWE, rest, gesamtBasis,
-           einkommenSatz, zuschussWeitereWE };
+           einkommenSatz, zuschussWeitereWE, we1Max };
 }
 
 // § 35c EStG – Steuerermäßigung über 3 Jahre berechnen
@@ -301,6 +323,42 @@ function berechneSteuer35c(investition) {
 }
 
 // ═════════════════════════════════════════════════════════════════════════════
+// WERTE AUS DER ADRESSZEILE
+// Erlaubt es, den Rechner vorbefüllt aufzurufen — etwa aus einem fertigen
+// Angebot heraus, damit niemand Zahlen abtippen muss:
+//   /rechner?invest=37178&verbrauch=18000&jaz=3,6&heiztyp=oel&gebaeude=efh
+// Fehlt ein Parameter oder ist er unplausibel, bleibt der bisherige Vorgabewert.
+// ═════════════════════════════════════════════════════════════════════════════
+const URL_PARAMS = (() => {
+  try { return new URLSearchParams(window.location.search); }
+  catch { return new URLSearchParams(); }
+})();
+
+function paramZahl(namen, vorgabe, min, max) {
+  for (const name of [].concat(namen)) {
+    const roh = URL_PARAMS.get(name);
+    if (roh == null || roh.trim() === "") continue;
+    let s = roh.trim();
+    // Komma = Dezimalzeichen, Punkte davor sind Tausendertrenner ("37.178,50").
+    // Ohne Komma: "37.178" ist ein Tausenderwert, "3.6" eine Kommazahl.
+    if (s.includes(",")) s = s.replace(/\./g, "").replace(",", ".");
+    else if (/^\d{1,3}(\.\d{3})+$/.test(s)) s = s.replace(/\./g, "");
+    const wert = parseFloat(s);
+    if (Number.isFinite(wert) && wert >= min && wert <= max) return wert;
+  }
+  return vorgabe;
+}
+
+function paramWahl(name, vorgabe, erlaubt) {
+  const roh = (URL_PARAMS.get(name) || "").trim().toLowerCase();
+  return erlaubt.includes(roh) ? roh : vorgabe;
+}
+
+// Wurde überhaupt etwas übergeben? Dann bekommt der Nutzer einen Hinweis.
+const HAT_URL_WERTE = ["invest", "verbrauch", "jaz", "cop", "jahre", "heiztyp", "gebaeude"]
+  .some(n => (URL_PARAMS.get(n) || "").trim() !== "");
+
+// ═════════════════════════════════════════════════════════════════════════════
 // HAUPT-APP
 // ═════════════════════════════════════════════════════════════════════════════
 export default function App() {
@@ -310,20 +368,27 @@ export default function App() {
   const isDark = themeKey === "dark";
 
   // ── Navigation ─────────────────────────────────────────────────────────────
-  const [tab, setTab] = useState("rechner");
+  const [tab, setTab] = useState(() =>
+    paramWahl("tab", "rechner", ["rechner", "foerderung", "einstellungen"]));
 
   // ── Gebäude & Heizung ──────────────────────────────────────────────────────
-  const [heiztyp,  setHeiztyp]  = useState("gas");
-  const [gebaeude, setGebaeude] = useState("efh");
+  const [heiztyp,  setHeiztyp]  = useState(() =>
+    paramWahl("heiztyp", "gas", ["gas", "oel", "kohle", "nachtspeicher", "fernwaerme"]));
+  const [gebaeude, setGebaeude] = useState(() =>
+    paramWahl("gebaeude", "efh", ["efh", "zfh"]));
   const [selbstWE, setSelbstWE] = useState(1);
 
   // ── Wärmebedarf & WP ───────────────────────────────────────────────────────
-  const [verbrauch, setVerbrauch] = useState(20000);
-  const [cop,       setCop]       = useState(3.5);
-  const [jahre,     setJahre]     = useState(20);
+  const [verbrauch, setVerbrauch] = useState(() =>
+    Math.round(paramZahl("verbrauch", 20000, 1000, 200000)));
+  const [cop,       setCop]       = useState(() =>
+    paramZahl(["jaz", "cop"], 3.5, 1.5, 7));
+  const [jahre,     setJahre]     = useState(() =>
+    Math.round(paramZahl("jahre", 20, 5, 40)));
 
   // ── Investition & KfW ──────────────────────────────────────────────────────
-  const [investition,  setInvestition]  = useState(22000);
+  const [investition,  setInvestition]  = useState(() =>
+    Math.round(paramZahl("invest", 22000, 0, 500000)));
   const [gasAlt,       setGasAlt]       = useState(true);
   const [mitKlima,     setMitKlima]     = useState(true);
   const [haushaltseinkommen, setHaushaltseinkommen] = useState(55000); // zu versteuerndes Haushaltseinkommen €
@@ -352,10 +417,12 @@ export default function App() {
 
   const klimaZeitraum = KLIMA_ZEITRAEUME.find(z=>z.id===klimaZeitraumId) || KLIMA_ZEITRAEUME[0];
 
+  const we1Max = kfwWE1Hoechstbetrag(stichtagFuerZeitraum(klimaZeitraum));
+
   const kfw = useMemo(() => berechneKfW({
     gebaeude, selbstgenutztWE:selbstWE, investition, anzahlWE,
-    gasAlt, mitKlima, klimaSatz:klimaZeitraum.satz, haushaltseinkommen, kindImHaushalt, heiztyp,
-  }), [gebaeude, selbstWE, investition, anzahlWE, gasAlt, mitKlima, klimaZeitraum.satz, haushaltseinkommen, kindImHaushalt, heiztyp]);
+    gasAlt, mitKlima, klimaSatz:klimaZeitraum.satz, haushaltseinkommen, kindImHaushalt, heiztyp, we1Max,
+  }), [gebaeude, selbstWE, investition, anzahlWE, gasAlt, mitKlima, klimaZeitraum.satz, haushaltseinkommen, kindImHaushalt, heiztyp, we1Max]);
 
   const steuer35c = useMemo(() => berechneSteuer35c(investition), [investition]);
   const berechtigt35c = gebaeudeUeber10Jahre && selbstWE >= 1;
@@ -611,6 +678,19 @@ export default function App() {
         </div>
       </div>
 
+      {/* Werte kamen aus der Adresszeile — etwa aus einem Angebot heraus */}
+      {HAT_URL_WERTE && (
+        <div style={{
+          display:"flex", alignItems:"center", gap:8, padding:"10px 14px", marginBottom:14,
+          borderRadius:10, border:`1px solid ${T.accent}`, background:T.card,
+          fontSize:12.5, color:T.text,
+        }}>
+          <span style={{ fontSize:15 }}>📋</span>
+          <span>Die Werte wurden aus Ihrem Angebot übernommen. Sie können jeden
+            Wert hier weiterhin ändern.</span>
+        </div>
+      )}
+
       {/* ══════════════════════════════════════════════════════════════════════
           TAB: RECHNER
       ══════════════════════════════════════════════════════════════════════ */}
@@ -812,7 +892,7 @@ export default function App() {
                       <span style={{ fontSize:16, fontWeight:800, color:T.accent, minWidth:30 }}>{anzahlWE}</span>
                     </div>
                     <div style={{ fontSize:10, color:T.textFaint, marginBottom:10, lineHeight:1.7 }}>
-                      WE 1: {fmt(KFW_WE1)} · WE 2–6: je {fmt(KFW_WE2_6)} · ab WE 7: je {fmt(KFW_WE7PLUS)} Förderbasis
+                      WE 1: {fmt(kfw.we1Max)} · WE 2–6: je {fmt(KFW_WE2_6)} · ab WE 7: je {fmt(KFW_WE7PLUS)} Förderbasis
                     </div>
                     <div style={{ fontSize:11, color:T.textMuted, marginBottom:8, fontWeight:600 }}>Nutzung durch den Eigentümer:</div>
                     {[
@@ -837,7 +917,7 @@ export default function App() {
                       background:T.infoBoxAmber, borderRadius:8, lineHeight:1.7 }}>
                       ⚖️ <strong>Wichtig (KfW 458, Stand 21.07.2026):</strong> Die Investitionskosten werden
                       <strong> anteilig auf die Wohneinheiten</strong> verteilt; je WE wird auf den eigenen
-                      Höchstbetrag gedeckelt (WE 1: {fmt(KFW_WE1)}, WE 2–6: je {fmt(KFW_WE2_6)}). Der <strong>Einkommensbonus</strong> gilt
+                      Höchstbetrag gedeckelt (WE 1: {fmt(kfw.we1Max)}, WE 2–6: je {fmt(KFW_WE2_6)}). Der <strong>Einkommensbonus</strong> gilt
                       nur für die <strong>eine selbstgenutzte Hauptwohneinheit</strong>, der <strong>Klimabonus</strong>
                       für jede selbstgenutzte WE. Vermietete WE erhalten nur die Grundförderung (30 %).
                     </div>
@@ -923,7 +1003,7 @@ export default function App() {
 
                 <div style={{ fontSize:10, color:T.textFaint, lineHeight:1.7, marginTop:8 }}>
                   Seit 21.07.2026 entfallen: Effizienzbonus (5 %) und Emissionsminderungszuschlag (2.500 €) ersatzlos.
-                  Förderdeckel je Wohneinheit jetzt {KFW_CAP} % (vorher 70 %).
+                  Förderdeckel je Wohneinheit: 70 %, bei Einkommen bis 30.000 € (mit Kind bis 40.000 €) 80 %.
                 </div>
               </div>
               )}
@@ -945,7 +1025,7 @@ export default function App() {
                     <div style={{ fontSize:10, color:T.textFaint, marginBottom:6, marginTop:-2, paddingLeft:2 }}>
                       Aufteilung: {fmt(kfw.anteilProWE)} je Wohneinheit ({anzahlWE} WE, gleichmäßig)
                     </div>
-                    <Row label={`Förderfähig WE 1 (Anteil, max. ${fmt(KFW_WE1)})`} value={fmt(kfw.basisWE1)} color={T.textMuted} />
+                    <Row label={`Förderfähig WE 1 (Anteil, max. ${fmt(kfw.we1Max)})`} value={fmt(kfw.basisWE1)} color={T.textMuted} />
                     <Row label={`Förderfähig WE 2 (Anteil, max. ${fmt(KFW_WE2_6)})`} value={fmt(kfw.basisWE2)} color={T.textMuted} />
                     {anzahlWE > 2 && <Row label={`Förderfähig WE 3–${Math.min(anzahlWE,6)}: je ${fmt(KFW_WE2_6)} / ab WE7: je ${fmt(KFW_WE7PLUS)}`} value={fmt(kfw.basisWeitereWE)} color={T.textMuted} />}
                     {kfw.rest>0 && <Row label="Über KfW-Deckel (0% Förderung)" value={fmt(kfw.rest)} color={isDark?"rgba(255,160,80,0.85)":"#c05010"} />}
@@ -953,7 +1033,7 @@ export default function App() {
                     <Row label={`Zuschuss WE 1 — ${selbstWE>=1?"selbst genutzt":"vermietet"} (${kfw.we1.satz}%)`}
                       value={fmt(kfw.we1.zuschuss)} color={T.accent} bold />
                     <div style={{ fontSize:10, color:T.textFaint, marginBottom:8, marginTop:-2, paddingLeft:2 }}>
-                      30% Grund{kfw.we1.klima>0?` + ${kfw.we1.klima}% Klima`:""}{kfw.we1.eink>0?` + ${kfw.we1.eink}% Einkommen`:""}{kfw.we1.grund+kfw.we1.klima+kfw.we1.eink>KFW_CAP?` (auf ${KFW_CAP}% gedeckelt)`:""}
+                      30% Grund{kfw.we1.klima>0?` + ${kfw.we1.klima}% Klima`:""}{kfw.we1.eink>0?` + ${kfw.we1.eink}% Einkommen`:""}{kfw.we1.grund+kfw.we1.klima+kfw.we1.eink>kfw.we1.cap?` (auf ${kfw.we1.cap}% gedeckelt)`:""}
                     </div>
                     {kfw.we2 && <><Row label={`Zuschuss WE 2 — ${selbstWE>=2?"selbst genutzt":"vermietet"} (${kfw.we2.satz}%)`}
                       value={fmt(kfw.we2.zuschuss)} color={T.accent} bold />
@@ -963,7 +1043,7 @@ export default function App() {
                     {anzahlWE > 2 && kfw.zuschussWeitereWE > 0 && <Row label={`Zuschuss WE 3–${anzahlWE} (vermietet, je 30%)`} value={fmt(kfw.zuschussWeitereWE)} color={T.accent} bold />}
                   </>) : (<>
                     <Row label="Investition gesamt" value={fmt(investition)} />
-                    <Row label={`Förderfähig (max. ${fmt(KFW_WE1)})`} value={fmt(kfw.basisWE1)} color={T.textMuted} />
+                    <Row label={`Förderfähig (max. ${fmt(kfw.we1Max)})`} value={fmt(kfw.basisWE1)} color={T.textMuted} />
                     {kfw.rest>0 && <Row label="Über KfW-Deckel (0% Förderung)" value={fmt(kfw.rest)} color={isDark?"rgba(255,160,80,0.85)":"#c05010"} />}
                     <div style={{ height:1, background:T.divider, margin:"8px 0" }} />
                     <Row label={`KfW-Zuschuss (${kfw.we1.satz}%)`} value={fmt(kfw.we1.zuschuss)} color={T.accent} bold />
@@ -1008,7 +1088,7 @@ export default function App() {
                 <div style={{ display:"grid", gridTemplateColumns:"1fr 1fr", gap:10 }}>
                   {EINK_SZENARIEN.map(s=>{
                     const k = berechneKfW({ gebaeude, selbstgenutztWE:selbstWE, investition, anzahlWE,
-                      gasAlt, mitKlima, klimaSatz:klimaZeitraum.satz, haushaltseinkommen:s.beispiel, kindImHaushalt:false, heiztyp });
+                      gasAlt, mitKlima, klimaSatz:klimaZeitraum.satz, haushaltseinkommen:s.beispiel, kindImHaushalt:false, heiztyp, we1Max });
                     const isAktiv = kfw.einkommenSatz === s.satz;
                     return (
                       <div key={s.id} onClick={()=>{ setHaushaltseinkommen(s.beispiel); setKindImHaushalt(false); }}
